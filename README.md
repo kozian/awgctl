@@ -13,14 +13,14 @@ Runs on the **host machine**, communicates with the container via `docker exec` 
 ## Installation
 
 ```bash
-curl -o /usr/local/bin/awgctl https://raw.githubusercontent.com/<owner>/awgctl/main/awgctl
+curl -o /usr/local/bin/awgctl https://raw.githubusercontent.com/kozian/awgctl/main/awgctl
 chmod +x /usr/local/bin/awgctl
 ```
 
 Or clone and symlink:
 
 ```bash
-git clone https://github.com/<owner>/awgctl.git
+git clone https://github.com/kozian/awgctl.git
 ln -s "$(pwd)/awgctl/awgctl" /usr/local/bin/awgctl
 ```
 
@@ -83,6 +83,13 @@ Set them in `.bashrc`, `.env`, or a systemd unit:
 export AWGCTL_ENDPOINT="203.0.113.1:51820"
 export AWGCTL_DNS="8.8.8.8, 8.8.4.4"
 ```
+
+For AmneziaWG versions 1.0–1.5 use `/opt/amnezia/awg/wg0.conf` instead of `awg0.conf`.
+
+```bash
+export AWGCTL_CONFIG_PATH='/opt/amnezia/awg/wg0.conf'
+```
+
 
 ## AmneziaVPN compatibility
 

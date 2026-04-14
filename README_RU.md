@@ -13,14 +13,14 @@ CLI-утилита для управления пирами AmneziaWG-серве
 ## Установка
 
 ```bash
-curl -o /usr/local/bin/awgctl https://raw.githubusercontent.com/<owner>/awgctl/main/awgctl
+curl -o /usr/local/bin/awgctl https://raw.githubusercontent.com/kozian/awgctl/main/awgctl
 chmod +x /usr/local/bin/awgctl
 ```
 
 Или клонировать и создать симлинк:
 
 ```bash
-git clone https://github.com/<owner>/awgctl.git
+git clone https://github.com/kozian/awgctl.git
 ln -s "$(pwd)/awgctl/awgctl" /usr/local/bin/awgctl
 ```
 
@@ -82,6 +82,12 @@ awgctl peer add alice > alice.conf
 ```bash
 export AWGCTL_ENDPOINT="203.0.113.1:51820"
 export AWGCTL_DNS="8.8.8.8, 8.8.4.4"
+```
+
+Для AmneziaWG версии 1.0–1.5 используй `/opt/amnezia/awg/wg0.conf` вместо `awg0.conf`.
+
+```bash
+export AWGCTL_CONFIG_PATH='/opt/amnezia/awg/wg0.conf'
 ```
 
 ## Совместимость с AmneziaVPN
