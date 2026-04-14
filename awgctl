@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""
+awgctl — AmneziaWG peer management CLI
+
+Manages peers for an AmneziaWG server running inside a Docker container
+(as deployed by the AmneziaVPN client). Runs on the host machine and
+communicates with the container via docker exec / docker cp.
+
+Compatible with the AmneziaVPN desktop client: updates both the AWG
+config file and the clientsTable JSON so that peers created here are
+visible in the AmneziaVPN UI and vice-versa.
+
+Usage:
+    awgctl peer add <name>                  Create a peer, print config to stdout
+    awgctl peer list                        Show all peers with live status
+    awgctl peer remove <name|pubkey>         Remove a peer
+    awgctl peer rename <oldname> <newname>  Rename a peer
+    awgctl show                             Show awg/wg interface status
+    awgctl awg.conf                         Print server config
+    awgctl clientTable                      Print clientsTable JSON
+
+Environment:
+    AWGCTL_ENDPOINT             Server endpoint (host:port). Auto-detected if not set.
+    AWGCTL_DNS                  DNS for clients (default: 1.1.1.1, 1.0.0.1)
+    AWGCTL_ALLOWED_IPS          Client AllowedIPs (default: 0.0.0.0/0, ::/0)
+    AWGCTL_KEEPALIVE            PersistentKeepalive seconds (default: 25)
+    AWGCTL_CONFIG_PATH          Config path inside container (default: /opt/amnezia/awg/awg0.conf)
+    AWGCTL_CLIENTS_TABLE_PATH   clientsTable path inside container (default: next to config)
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from ipaddress import IPv4Address
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Config defaults (override via environment)
+# ---------------------------------------------------------------------------
+DEFAULT_DNS = os.environ.get("AWGCTL_DNS", "1.1.1.1, 1.0.0.1")
+DEFAULT_ALLOWED_IPS = os.environ.get("AWGCTL_ALLOWED_IPS", "0.0.0.0/0, ::/0")
+DEFAULT_KEEPALIVE = os.environ.get("AWGCTL_KEEPALIVE", "25")
+
+AWG_CONFIG_PATH = os.environ.get("AWGCTL_CONFIG_PATH", "/opt/amnezia/awg/awg0.conf")
+CLIENTS_TABLE_PATH = os.environ.get("AWGCTL_CLIENTS_TABLE_PATH", "/opt/amnezia/awg/clientsTable")
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def die(msg: str):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def docker_exec(container: str, shell_cmd: str) -> str | None:
+    r = run(["docker", "exec", container, "sh", "-c", shell_cmd])
+    return r.stdout if r.returncode == 0 else None
+
+
+def docker_exec_bash(container: str, shell_cmd: str) -> str | None:
+    r = run(["docker", "exec", container, "bash", "-c", shell_cmd])
+    return r.stdout if r.returncode == 0 else None
+
+
+def write_to_container(container: str, content: str, remote_path: str):
+    """Write content to a file inside the container via docker cp."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".tmp", delete=False) as f:
+        f.write(content)
+        tmp = f.name
+    try:
+        run(["docker", "cp", tmp, f"{container}:{remote_path}"])
+    finally:
+        os.unlink(tmp)
+
+# ---------------------------------------------------------------------------
+# Container discovery
+# ---------------------------------------------------------------------------
+
+def find_container() -> str:
+    r = run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"])
+    if r.returncode != 0:
+        die("docker is not running or not accessible")
+    for line in r.stdout.strip().splitlines():
+        parts = line.split("\t")
+        cid, name = parts[0], parts[1]
+        image = parts[2] if len(parts) > 2 else ""
+        haystack = f"{name} {image}".lower()
+        if "amnezia-awg" in haystack or "amnezia-wg" in haystack or "amneziawg" in haystack:
+            return cid
+    die("AmneziaWG container not found. Is it running?")
+
+
+def detect_wg_bin(container: str) -> str:
+    for candidate in ("awg", "wg"):
+        out = docker_exec(container, f"command -v {candidate}")
+        if out and out.strip():
+            return candidate
+    die("neither 'awg' nor 'wg' found inside the container")
+
+
+def detect_interface(config_path: str) -> str:
+    return Path(config_path).stem
+
+
+
+# ---------------------------------------------------------------------------
+# Server config: read & split into sections
+# ---------------------------------------------------------------------------
+
+def read_raw_config(container: str, config_path: str) -> str:
+    raw = docker_exec(container, f"cat {config_path}")
+    if not raw:
+        die("cannot read server config")
+    return raw
+
+
+def split_config_sections(raw: str) -> tuple[list[str], list[str]]:
+    """Split raw config into [Interface] lines and raw [Peer] blocks.
+
+    Returns (interface_lines, peer_blocks) where interface_lines are the
+    lines between [Interface] and the first [Peer], and peer_blocks are
+    complete text chunks including comments preceding each [Peer] header.
+    """
+    interface_lines: list[str] = []
+    peer_blocks: list[str] = []
+
+    current_block: list[str] = []
+    in_interface = False
+    in_peer = False
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+
+        if stripped == "[Interface]":
+            in_interface = True
+            in_peer = False
+            continue
+
+        if stripped == "[Peer]":
+            if in_peer and current_block:
+                peer_blocks.append("\n".join(current_block))
+            current_block = ["[Peer]"]
+            in_interface = False
+            in_peer = True
+            continue
+
+        if in_interface:
+            interface_lines.append(line)
+        elif in_peer:
+            current_block.append(line)
+        elif not in_interface and not in_peer:
+            # lines between last interface line and [Peer] (e.g. comments)
+            # attach to next peer block as a prefix
+            if stripped.startswith("#") or stripped == "":
+                current_block.append(line)
+
+    if in_peer and current_block:
+        peer_blocks.append("\n".join(current_block))
+
+    return interface_lines, peer_blocks
+
+
+def get_interface_value(interface_lines: list[str], key: str) -> str | None:
+    for line in interface_lines:
+        if "=" in line:
+            k, _, v = line.partition("=")
+            if k.strip() == key:
+                return v.strip()
+    return None
+
+# ---------------------------------------------------------------------------
+# Build client [Interface] from server [Interface]
+# ---------------------------------------------------------------------------
+
+SKIP_SERVER_KEYS = {"PrivateKey", "Address", "ListenPort", "PostUp", "PostDown",
+                    "SaveConfig", "Table", "PreUp", "PreDown"}
+
+
+def build_client_interface(
+    interface_lines: list[str],
+    client_priv: str,
+    client_ip: str,
+) -> str:
+    """Take server [Interface], replace client-specific fields, keep the rest."""
+    lines = ["[Interface]"]
+    lines.append(f"Address = {client_ip}/32")
+    lines.append(f"DNS = {DEFAULT_DNS}")
+    lines.append(f"PrivateKey = {client_priv}")
+
+    for raw_line in interface_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        key = stripped.partition("=")[0].strip()
+        if key in SKIP_SERVER_KEYS:
+            continue
+        lines.append(stripped)
+
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# Build client [Peer] (the server as a peer)
+# ---------------------------------------------------------------------------
+
+def build_client_peer(server_pub: str, psk: str, endpoint: str) -> str:
+    return "\n".join([
+        "[Peer]",
+        f"PublicKey = {server_pub}",
+        f"PresharedKey = {psk}",
+        f"AllowedIPs = {DEFAULT_ALLOWED_IPS}",
+        f"Endpoint = {endpoint}",
+        f"PersistentKeepalive = {DEFAULT_KEEPALIVE}",
+    ])
+
+# ---------------------------------------------------------------------------
+# clientsTable CRUD
+# ---------------------------------------------------------------------------
+
+def read_clients_table(container: str, ct_path: str) -> list:
+    raw = docker_exec(container, f"cat {ct_path}")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def write_clients_table(container: str, ct_path: str, table: list):
+    write_to_container(container, json.dumps(table, indent=2), ct_path)
+
+
+def ct_find(table: list, identifier: str):
+    """Find entry by clientName first, then by clientId (pubkey)."""
+    for i, entry in enumerate(table):
+        if entry.get("userData", {}).get("clientName") == identifier:
+            return i, entry
+    for i, entry in enumerate(table):
+        if entry.get("clientId") == identifier:
+            return i, entry
+    return None, None
+
+# ---------------------------------------------------------------------------
+# Key generation (inside the container)
+# ---------------------------------------------------------------------------
+
+def gen_keys(container: str, wg_bin: str) -> tuple[str, str, str]:
+    priv = (docker_exec(container, f"{wg_bin} genkey") or "").strip()
+    pub = (docker_exec(container, f"echo '{priv}' | {wg_bin} pubkey") or "").strip()
+    psk = (docker_exec(container, f"{wg_bin} genpsk") or "").strip()
+    if not priv or not pub or not psk:
+        die("failed to generate keys inside the container")
+    return priv, pub, psk
+
+
+def derive_server_pubkey(container: str, wg_bin: str, privkey: str) -> str:
+    pub = (docker_exec(container, f"echo '{privkey}' | {wg_bin} pubkey") or "").strip()
+    if not pub:
+        die("failed to derive server public key")
+    return pub
+
+# ---------------------------------------------------------------------------
+# IP allocation
+# ---------------------------------------------------------------------------
+
+def collect_used_ips(interface_lines: list[str], peer_blocks: list[str]) -> set[IPv4Address]:
+    ips: set[IPv4Address] = set()
+    addr = get_interface_value(interface_lines, "Address")
+    if addr:
+        m = re.match(r"(\d+\.\d+\.\d+\.\d+)", addr)
+        if m:
+            ips.add(IPv4Address(m.group(1)))
+    for block in peer_blocks:
+        for m in re.finditer(r"AllowedIPs\s*=\s*(\d+\.\d+\.\d+\.\d+)", block):
+            ips.add(IPv4Address(m.group(1)))
+    return ips
+
+
+def allocate_ip(interface_lines: list[str], peer_blocks: list[str]) -> str:
+    used = collect_used_ips(interface_lines, peer_blocks)
+    addr = get_interface_value(interface_lines, "Address") or "10.8.1.1/24"
+    m = re.match(r"(\d+\.\d+\.\d+)\.\d+", addr)
+    if not m:
+        die(f"cannot parse server Address: {addr}")
+    prefix = m.group(1)
+
+    for octet in range(2, 255):
+        candidate = IPv4Address(f"{prefix}.{octet}")
+        if candidate not in used:
+            return str(candidate)
+    die("no free IPs left in the subnet")
+
+# ---------------------------------------------------------------------------
+# Peer removal from server config
+# ---------------------------------------------------------------------------
+
+def remove_peer_block(peer_blocks: list[str], pubkey: str) -> list[str]:
+    result = []
+    found = False
+    for block in peer_blocks:
+        if pubkey in block:
+            found = True
+            continue
+        result.append(block)
+    if not found:
+        die("peer public key not found in server config")
+    return result
+
+# ---------------------------------------------------------------------------
+# Endpoint resolution
+# ---------------------------------------------------------------------------
+
+def detect_host_ip() -> str | None:
+    """Detect the host's outbound IP via 'ip route get 8.8.8.8'."""
+    r = run(["ip", "route", "get", "8.8.8.8"])
+    if r.returncode == 0:
+        m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", r.stdout)
+        if m:
+            return m.group(1)
+    return None
+
+
+def resolve_endpoint(iface_lines: list[str]) -> str:
+    """Return host:port from AWGCTL_ENDPOINT or auto-detect."""
+    explicit = os.environ.get("AWGCTL_ENDPOINT", "").strip()
+    if explicit:
+        return explicit
+
+    ip = detect_host_ip()
+    if not ip:
+        die("cannot detect host IP and AWGCTL_ENDPOINT is not set.\n"
+            "  export AWGCTL_ENDPOINT=<server_ip>:<port>")
+
+    port = get_interface_value(iface_lines, "ListenPort") or "443"
+    endpoint = f"{ip}:{port}"
+    print(f"# auto-detected endpoint: {endpoint}", file=sys.stderr)
+    return endpoint
+
+
+# ---------------------------------------------------------------------------
+# Reassemble and write server config
+# ---------------------------------------------------------------------------
+
+def reassemble_config(interface_lines: list[str], peer_blocks: list[str]) -> str:
+    parts = ["[Interface]"]
+    parts.extend(interface_lines)
+    for block in peer_blocks:
+        parts.append("")
+        parts.append(block)
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def write_and_sync(container: str, config_path: str, config_text: str,
+                   wg_bin: str, iface: str):
+    write_to_container(container, config_text, config_path)
+    docker_exec_bash(
+        container,
+        f"{wg_bin} syncconf {iface} <({wg_bin}-quick strip {config_path})",
+    )
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_peer_add(args):
+    name: str = args.name
+    if not re.match(r"^[a-zA-Z0-9_.-]+$", name):
+        die("name must contain only [a-zA-Z0-9_.-]")
+
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+    wg_bin      = detect_wg_bin(container)
+    iface       = detect_interface(config_path)
+    ct_path     = CLIENTS_TABLE_PATH
+
+    raw = read_raw_config(container, config_path)
+    iface_lines, peer_blocks = split_config_sections(raw)
+
+    endpoint = resolve_endpoint(iface_lines)
+
+    table = read_clients_table(container, ct_path)
+    _, existing = ct_find(table, name)
+    if existing:
+        die(f"peer '{name}' already exists")
+
+    client_priv, client_pub, psk = gen_keys(container, wg_bin)
+    client_ip = allocate_ip(iface_lines, peer_blocks)
+
+    server_privkey = get_interface_value(iface_lines, "PrivateKey")
+    if not server_privkey:
+        die("PrivateKey not found in server config")
+    server_pub = derive_server_pubkey(container, wg_bin, server_privkey)
+
+    new_peer = "\n".join([
+        f"# {name}",
+        "[Peer]",
+        f"PublicKey = {client_pub}",
+        f"PresharedKey = {psk}",
+        f"AllowedIPs = {client_ip}/32",
+    ])
+    peer_blocks.append(new_peer)
+    write_and_sync(container, config_path,
+                   reassemble_config(iface_lines, peer_blocks), wg_bin, iface)
+
+    table.append({
+        "clientId": client_pub,
+        "userData": {
+            "clientName": name,
+            "creationDate": datetime.now().isoformat(),
+        },
+    })
+    write_clients_table(container, ct_path, table)
+
+    client_config = (
+        build_client_interface(iface_lines, client_priv, client_ip)
+        + "\n\n"
+        + build_client_peer(server_pub, psk, endpoint)
+        + "\n"
+    )
+    print(client_config, end="")
+    print(f"# peer '{name}' added: {client_ip}", file=sys.stderr)
+
+
+def cmd_peer_list(args):
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+    wg_bin      = detect_wg_bin(container)
+    iface       = detect_interface(config_path)
+    ct_path     = CLIENTS_TABLE_PATH
+
+    table = read_clients_table(container, ct_path)
+    name_of: dict[str, str] = {}
+    for entry in table:
+        name_of[entry.get("clientId", "")] = (
+            entry.get("userData", {}).get("clientName", ""))
+
+    raw = docker_exec(container, f"{wg_bin} show {iface} dump")
+    if not raw or len(raw.strip().splitlines()) < 2:
+        print("No peers.")
+        return
+
+    def fmt_bytes(b: int) -> str:
+        if b < 1024:       return f"{b} B"
+        if b < 1024 ** 2:  return f"{b / 1024:.1f} KiB"
+        if b < 1024 ** 3:  return f"{b / 1024 ** 2:.1f} MiB"
+        return f"{b / 1024 ** 3:.1f} GiB"
+
+    def fmt_handshake(ts: str) -> str:
+        if not ts or ts == "0":
+            return "never"
+        s = int((datetime.now() - datetime.fromtimestamp(int(ts))).total_seconds())
+        if s < 60:    return f"{s}s ago"
+        if s < 3600:  return f"{s // 60}m ago"
+        if s < 86400: return f"{s // 3600}h ago"
+        return f"{s // 86400}d ago"
+
+    rows: list[tuple] = []
+    for line in raw.strip().splitlines()[1:]:
+        cols = line.split("\t")
+        if len(cols) < 8:
+            continue
+        pubkey, _psk, _ep, allowed_ips, handshake, rx, tx, _ka = cols[:8]
+        ip_m = re.search(r"(\d+\.\d+\.\d+\.\d+)", allowed_ips)
+        rows.append((
+            name_of.get(pubkey, "???"),
+            ip_m.group(1) if ip_m else allowed_ips,
+            fmt_handshake(handshake),
+            fmt_bytes(int(rx)),
+            fmt_bytes(int(tx)),
+            pubkey[:20] + "…",
+        ))
+
+    if not rows:
+        print("No peers.")
+        return
+
+    headers = ("NAME", "IP", "HANDSHAKE", "RX", "TX", "PUBKEY")
+    widths = [
+        max(len(h), *(len(r[i]) for r in rows))
+        for i, h in enumerate(headers)
+    ]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for r in rows:
+        print(fmt.format(*r))
+
+
+def cmd_peer_remove(args):
+    name: str = args.name
+
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+    wg_bin      = detect_wg_bin(container)
+    iface       = detect_interface(config_path)
+    ct_path     = CLIENTS_TABLE_PATH
+
+    table = read_clients_table(container, ct_path)
+    idx, entry = ct_find(table, name)
+    if entry is None:
+        die(f"peer '{name}' not found")
+    pubkey = entry["clientId"]
+
+    raw = read_raw_config(container, config_path)
+    iface_lines, peer_blocks = split_config_sections(raw)
+    peer_blocks = remove_peer_block(peer_blocks, pubkey)
+    write_and_sync(container, config_path,
+                   reassemble_config(iface_lines, peer_blocks), wg_bin, iface)
+
+    table.pop(idx)
+    write_clients_table(container, ct_path, table)
+
+    print(f"peer '{name}' removed")
+
+
+def cmd_peer_rename(args):
+    old: str = args.oldname
+    new: str = args.newname
+
+    if not re.match(r"^[a-zA-Z0-9_.-]+$", new):
+        die("new name must contain only [a-zA-Z0-9_.-]")
+
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+    wg_bin      = detect_wg_bin(container)
+    iface       = detect_interface(config_path)
+    ct_path     = CLIENTS_TABLE_PATH
+
+    table = read_clients_table(container, ct_path)
+
+    # Check new name doesn't already exist
+    _, dup = ct_find(table, new)
+    if dup is not None:
+        die(f"peer '{new}' already exists")
+
+    idx, entry = ct_find(table, old)
+    if entry is None:
+        die(f"peer '{old}' not found")
+
+    pubkey = entry["clientId"]
+    old_name = entry["userData"]["clientName"]
+
+    # Update clientsTable
+    entry["userData"]["clientName"] = new
+    write_clients_table(container, ct_path, table)
+
+    # Update comment in server config
+    raw = read_raw_config(container, config_path)
+    iface_lines, peer_blocks = split_config_sections(raw)
+    updated_blocks = []
+    for block in peer_blocks:
+        if pubkey in block:
+            block = re.sub(rf"^# {re.escape(old_name)}$", f"# {new}",
+                           block, count=1, flags=re.MULTILINE)
+        updated_blocks.append(block)
+    write_and_sync(container, config_path,
+                   reassemble_config(iface_lines, updated_blocks), wg_bin, iface)
+
+    print(f"peer '{old_name}' renamed to '{new}'")
+
+
+# ---------------------------------------------------------------------------
+# Data retrieval commands
+# ---------------------------------------------------------------------------
+
+def cmd_show(args):
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+    wg_bin      = detect_wg_bin(container)
+    iface       = detect_interface(config_path)
+
+    out = docker_exec(container, f"{wg_bin} show {iface}")
+    if out:
+        print(out, end="")
+    else:
+        die("failed to run show")
+
+
+def cmd_awg_conf(args):
+    container   = find_container()
+    config_path = AWG_CONFIG_PATH
+
+    raw = read_raw_config(container, config_path)
+    print(raw, end="")
+
+
+def cmd_client_table(args):
+    container   = find_container()
+    ct_path     = CLIENTS_TABLE_PATH
+
+    raw = docker_exec(container, f"cat {ct_path}")
+    if raw:
+        print(raw, end="")
+    else:
+        print("[]")
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="awgctl",
+        description="AmneziaWG peer management CLI",
+        epilog="env: AWGCTL_ENDPOINT, AWGCTL_DNS, AWGCTL_ALLOWED_IPS, AWGCTL_KEEPALIVE, AWGCTL_CONFIG_PATH, AWGCTL_CLIENTS_TABLE_PATH",
+    )
+    sub = parser.add_subparsers(dest="resource")
+
+    # -- peer subcommands --
+    peer = sub.add_parser("peer", help="manage peers")
+    psub = peer.add_subparsers(dest="action")
+
+    p_add = psub.add_parser("add", help="create a new peer, print config to stdout")
+    p_add.add_argument("name", help="peer name (latin, digits, _ . -)")
+
+    psub.add_parser("list", help="list all peers with live status")
+
+    p_rm = psub.add_parser("remove", help="remove a peer")
+    p_rm.add_argument("name", help="peer name or public key to remove")
+
+    p_ren = psub.add_parser("rename", help="rename a peer")
+    p_ren.add_argument("oldname", help="current peer name or public key")
+    p_ren.add_argument("newname", help="new peer name")
+
+    # -- top-level data commands --
+    sub.add_parser("show", help="show awg/wg interface status")
+    sub.add_parser("awg.conf", help="print server config")
+    sub.add_parser("clientTable", help="print clientsTable JSON")
+
+    args = parser.parse_args()
+
+    top_dispatch = {
+        "show":        cmd_show,
+        "awg.conf":    cmd_awg_conf,
+        "clientTable": cmd_client_table,
+    }
+    if args.resource in top_dispatch:
+        top_dispatch[args.resource](args)
+        return
+
+    if args.resource != "peer":
+        parser.print_help()
+        sys.exit(0)
+
+    peer_dispatch = {
+        "add":    cmd_peer_add,
+        "list":   cmd_peer_list,
+        "remove": cmd_peer_remove,
+        "rename": cmd_peer_rename,
+    }
+    fn = peer_dispatch.get(args.action)
+    if fn:
+        fn(args)
+    else:
+        peer.print_help()
+
+
+if __name__ == "__main__":
+    main()
